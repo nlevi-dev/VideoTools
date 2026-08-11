@@ -5,19 +5,13 @@ A collection of Python scripts for video processing tasks.
 ## Requirements
 
 - Python 3.11
-- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`
+- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`, `torch`, `torchvision`
 
 ```bash
-pip install opencv-python easyocr Pillow python-Levenshtein tqdm
+pip install opencv-python easyocr Pillow python-Levenshtein tqdm torch torchvision
 ```
 
----
-
-## Common utilities (`common.py`)
-
-Shared across tools. Currently provides:
-
-- `select_bbox(video_path)` — opens a video in a seekable window, lets you drag a bounding box with the mouse, and returns `(x, y, w, h)` on ENTER. Also prints the result so you can copy it for use as a CLI argument.
+Also requires `ffmpeg` / `ffprobe` on `PATH`.
 
 ---
 
@@ -42,10 +36,12 @@ Extracts hardcoded (burnt-in) subtitles from a video using OCR and saves them as
 | `--lang` | One or more EasyOCR language codes (default: `en`) |
 | `--step N` | Process every Nth frame (default: `1` = every frame) |
 | `--out` | Output SRT path (default: `<video>.srt`) |
+| `--debug` | Also write pre-collapse raw segments as `<out>.debug.srt` + `.debug.json` |
+| `--debug_in FILE` | Skip video processing; reprocess a `.debug.json` through collapse+filter |
 
 If `--bbox` is omitted, an interactive window opens where you can seek through the video and drag a box over the subtitle region. The selected coordinates are printed so you can reuse them with `--bbox`.
 
-**Output:** `<video>.srt` and `<video>.json`. The JSON contains the same entries as the SRT plus the OCR bounding boxes and the crop region, and is used by the checker.
+**Output:** `<video>.srt` and `<video>.json`. The JSON contains the same entries as the SRT plus the OCR bounding boxes and the crop region, and is used by the checker and remover.
 
 **Processing pipeline:**
 - OCR is run on the cropped subtitle region each sampled frame via EasyOCR
@@ -53,7 +49,7 @@ If `--bbox` is omitted, an interactive window opens where you can seek through t
 - Text is normalised: `;`→`,`, `:`→`.`, non-alphanumeric/punctuation stripped, spaces before punctuation removed
 - Language-specific rules (currently Portuguese `pt`): `Eeu`→`E eu`, `eeu`→`e eu`, `Evocê`→`E você`, `evocê`→`e você`, standalone `0` replaced with `O` or `o` depending on sentence position
 - Consecutive frames with identical text are deduplicated into a single timed segment
-- Similar segments (Levenshtein distance ≤ 3 for short text, ≤ 7 for longer) are collapsed, with short blank gaps of up to 5 frames bridged
+- Similar segments (Levenshtein distance ≤ `min(max(3, len // 4), 12)`) are collapsed, with short blank gaps of up to 5 frames bridged
 - Segments shorter than 500 ms are dropped
 
 **Examples:**
@@ -64,6 +60,13 @@ If `--bbox` is omitted, an interactive window opens where you can seek through t
 
 # Known bbox, sample every 3rd frame
 ./subtitle_extractor.py movie.mkv --bbox 100 820 1720 120 --lang pt --step 3
+
+# Dump raw pre-collapse segments for inspection
+./subtitle_extractor.py movie.mkv --bbox 100 820 1720 120 --lang pt --debug
+
+# Re-run collapse+filter on a debug JSON without re-doing OCR
+./subtitle_extractor.py --debug_in movie.debug.json
+./subtitle_extractor.py movie.mkv --debug_in movie.debug.json  # reads fps from video
 ```
 
 #### Review
@@ -81,4 +84,51 @@ Opens each subtitle entry at its middle frame with the extracted text overlaid i
 
 ---
 
+### Burnt-in subtitle remover
+
+Removes hardcoded subtitles from a video using STTN (Spatial-Temporal Transformer Networks) inpainting. Reads the JSON produced by the extractor to know exactly which frames and regions to inpaint.
+
+**Script:** `subtitle_remover.py`
+
+**Requires:** `sttn/infer_model.pth` — copy from your STTN model source (gitignored).
+
+```bash
+./subtitle_remover.py <video> [--json FILE] [--out FILE] [--dil-x N] [--dil-y N] [--dil-t N]
+```
+
+| Argument | Description |
+|---|---|
+| `video` | Input video file |
+| `--json` | JSON file from extractor (default: `<video>.json`) |
+| `--out` | Output path (default: `<video>_no_subs<ext>`) |
+| `--dil-x N` | Horizontal mask dilation in pixels (default: `20`) |
+| `--dil-y N` | Vertical mask dilation in pixels (default: `10`) |
+| `--dil-t N` | Temporal mask dilation in frames (default: `5`) |
+
+**Processing pipeline:**
+- Per-frame masks are built from the OCR bounding boxes, dilated spatially (20 px horizontal, 10 px vertical by default) and temporally (±5 frames by default)
+- Frames are read sequentially; frames needing inpainting are batched in groups of 50
+- Each batch is inpainted with STTN: the frame strip covering the subtitle region is scaled to 640×120, processed by the transformer, then blended back using the per-frame mask
+- A sub progress bar tracks the STTN inference steps within each batch
+- Inpainted frames are written to `tmp_frames/` immediately as each batch completes; plain frames are written straight through
+- After all frames are written, ffmpeg reassembles the video using the original codec with audio copied, then `tmp_frames/` is deleted
+
+**Examples:**
+
+```bash
+./subtitle_remover.py movie.mkv
+./subtitle_remover.py movie.mkv --json custom.json --out clean.mkv
+./subtitle_remover.py movie.mkv --dil-x 30 --dil-t 8
+```
+
+---
+
 *More tools coming.*
+
+---
+
+## Credits
+
+The STTN inpainting model and supporting code (`sttn/`) are adapted from
+[video-subtitle-remover](https://github.com/YaoFANGUK/video-subtitle-remover)
+by YaoFANGUK, licensed under the Apache License 2.0.

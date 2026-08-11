@@ -1,4 +1,3 @@
-#!/home/levente/miniconda3/envs/tf21/bin/python
 """Extract burnt-in subtitles from a video file and save as SRT."""
 import argparse
 import json
@@ -10,7 +9,69 @@ import easyocr
 from Levenshtein import distance as lev_distance
 from tqdm import tqdm
 
-from common import select_bbox
+WINDOW = "VideoTools"
+_drawing = False
+_bbox = None  # (x, y, w, h)
+_start = None
+
+def _mouse_cb(event, x, y, flags, param):
+    global _drawing, _bbox, _start
+    if event == cv2.EVENT_LBUTTONDOWN:
+        _drawing = True
+        _start = (x, y)
+        _bbox = None
+    elif event == cv2.EVENT_MOUSEMOVE and _drawing:
+        _bbox = (*_start, x - _start[0], y - _start[1])
+    elif event == cv2.EVENT_LBUTTONUP:
+        _drawing = False
+        _bbox = (*_start, x - _start[0], y - _start[1])
+
+def select_bbox(video_path: str) -> tuple[int, int, int, int]:
+    """Open video with seekbar; drag to draw bbox. Press ENTER to confirm."""
+    global _bbox, _drawing, _start
+    _bbox = None
+    cap = cv2.VideoCapture(video_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cv2.namedWindow(WINDOW)
+    cv2.setMouseCallback(WINDOW, _mouse_cb)
+    cv2.createTrackbar("Frame", WINDOW, 0, total - 1, lambda _: None)
+    pos = -1
+    frame = None
+    while True:
+        tb = cv2.getTrackbarPos("Frame", WINDOW)
+        if tb != pos:
+            pos = tb
+            cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
+            ret, frame = cap.read()
+            if not ret:
+                frame = None
+        if frame is None:
+            cv2.waitKey(30)
+            continue
+        display = frame.copy()
+        if _bbox:
+            x, y, w, h = _bbox
+            cv2.rectangle(display, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        cv2.putText(display, "Drag bbox, ENTER to confirm, Q to quit", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        cv2.imshow(WINDOW, display)
+        key = cv2.waitKey(30) & 0xFF
+        if key == 13 and _bbox:  # ENTER
+            break
+        if key == ord('q'):
+            cap.release()
+            cv2.destroyAllWindows()
+            raise SystemExit("Cancelled")
+    cap.release()
+    cv2.destroyAllWindows()
+    x, y, w, h = _bbox
+    if w < 0:
+        x, w = x + w, -w
+    if h < 0:
+        y, h = y + h, -h
+    result = (x, y, w, h)
+    print(f"bbox: {list(result)}")
+    return result
+
 
 _ALLOWED = re.compile(r"[^\w .!?,]")  # strip everything except word chars + basic punct
 _MULTI_SPACE = re.compile(r" {2,}")
@@ -42,7 +103,7 @@ def normalise(text: str, langs: list[str]) -> str:
 
 def is_similar(a: str, b: str) -> bool:
     longer = max(len(a), len(b))
-    threshold = 3 if longer <= 20 else 7
+    threshold = min(max(3, longer // 4), 12)
     return lev_distance(a, b) <= threshold
 
 
@@ -113,8 +174,17 @@ def ocr_frame(reader: easyocr.Reader, frame, bbox: tuple, all_heights: list) -> 
     return text, bboxes
 
 
+def write_srt(subtitles: list[dict], path: str):
+    with open(path, "w", encoding="utf-8") as f:
+        for i, sub in enumerate(subtitles, 1):
+            f.write(f"{i}\n")
+            f.write(f"{ms_to_srt_time(sub['start_ms'])} --> "
+                    f"{ms_to_srt_time(sub['end_ms'])}\n")
+            f.write(f"{sub['text']}\n\n")
+
+
 def extract(video_path: str, bbox: tuple, langs: list[str],
-            step: int, out_path: str):
+            step: int, out_path: str, debug: bool = False):
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -122,6 +192,7 @@ def extract(video_path: str, bbox: tuple, langs: list[str],
     reader = easyocr.Reader(langs, gpu=True)
 
     subtitles: list[dict] = []  # {text, start_ms, end_ms, ocr_bboxes}
+    raw_segments: list[dict] = []  # pre-collapse, pre-filter (debug)
     current_text = ""
     current_start_ms = 0
     current_bboxes: list = []
@@ -141,12 +212,15 @@ def extract(video_path: str, bbox: tuple, langs: list[str],
 
                 if text != current_text:
                     if current_text:
-                        subtitles.append({
+                        seg = {
                             "text": current_text,
                             "start_ms": current_start_ms,
                             "end_ms": frame_ms,
                             "ocr_bboxes": current_bboxes,
-                        })
+                        }
+                        subtitles.append(seg)
+                        if debug:
+                            raw_segments.append(seg)
                     current_text = text
                     current_start_ms = frame_ms
                     current_bboxes = ocr_bboxes
@@ -157,10 +231,21 @@ def extract(video_path: str, bbox: tuple, langs: list[str],
     # flush last segment
     if current_text:
         end_ms = int((frame_idx / fps) * 1000)
-        subtitles.append({"text": current_text, "start_ms": current_start_ms,
-                           "end_ms": end_ms, "ocr_bboxes": current_bboxes})
+        seg = {"text": current_text, "start_ms": current_start_ms,
+               "end_ms": end_ms, "ocr_bboxes": current_bboxes}
+        subtitles.append(seg)
+        if debug:
+            raw_segments.append(seg)
 
     cap.release()
+
+    if debug:
+        stem = out_path.rsplit(".", 1)[0]
+        with open(stem + ".debug.json", "w", encoding="utf-8") as f:
+            json.dump({"crop_bbox": list(bbox), "fps": fps, "subtitles": raw_segments}, f,
+                      ensure_ascii=False, indent=2)
+        write_srt(raw_segments, stem + ".debug.srt")
+        print(f"Debug: {len(raw_segments)} raw segments written to {stem}.debug.srt + .debug.json")
 
     subtitles = collapse_similar(subtitles, fps)
     subtitles = [s for s in subtitles if s["end_ms"] - s["start_ms"] >= 500]
@@ -169,19 +254,14 @@ def extract(video_path: str, bbox: tuple, langs: list[str],
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"crop_bbox": list(bbox), "subtitles": subtitles}, f, ensure_ascii=False, indent=2)
 
-    with open(out_path, "w", encoding="utf-8") as f:
-        for i, sub in enumerate(subtitles, 1):
-            f.write(f"{i}\n")
-            f.write(f"{ms_to_srt_time(sub['start_ms'])} --> "
-                    f"{ms_to_srt_time(sub['end_ms'])}\n")
-            f.write(f"{sub['text']}\n\n")
+    write_srt(subtitles, out_path)
 
     print(f"Saved {len(subtitles)} subtitles to {out_path} + {json_path}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Extract burnt-in subtitles to SRT")
-    parser.add_argument("video", help="Input video file")
+    parser.add_argument("video", nargs="?", help="Input video file")
     parser.add_argument("--bbox", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                         help="Subtitle region (skip interactive selection)")
     parser.add_argument("--lang", nargs="+", default=["en"],
@@ -190,12 +270,41 @@ def main():
                         help="Process every Nth frame (default: 1 = every frame)")
     parser.add_argument("--out", default=None,
                         help="Output SRT path (default: <video>.srt)")
+    parser.add_argument("--debug", action="store_true",
+                        help="Also write pre-collapse raw segments as <out>.debug.srt + .debug.json")
+    parser.add_argument("--debug_in", default=None, metavar="DEBUG_JSON",
+                        help="Skip video processing; reprocess a .debug.json through collapse+filter")
     args = parser.parse_args()
+
+    if args.debug_in:
+        with open(args.debug_in, encoding="utf-8") as f:
+            data = json.load(f)
+        raw_segments = data["subtitles"]
+        crop_bbox = data["crop_bbox"]
+        if args.video:
+            cap = cv2.VideoCapture(args.video)
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            cap.release()
+        else:
+            fps = data.get("fps", 25.0)
+        stem = args.debug_in.replace(".debug.json", "")
+        out = args.out or stem + ".srt"
+        subtitles = collapse_similar(raw_segments, fps)
+        subtitles = [s for s in subtitles if s["end_ms"] - s["start_ms"] >= 500]
+        json_path = out.rsplit(".", 1)[0] + ".json"
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump({"crop_bbox": crop_bbox, "subtitles": subtitles}, f, ensure_ascii=False, indent=2)
+        write_srt(subtitles, out)
+        print(f"Saved {len(subtitles)} subtitles to {out} + {json_path}")
+        return
+
+    if not args.video:
+        parser.error("video is required unless --debug_in is used")
 
     bbox = tuple(args.bbox) if args.bbox else select_bbox(args.video)
     out = args.out or args.video.rsplit(".", 1)[0] + ".srt"
 
-    extract(args.video, bbox, args.lang, args.step, out)
+    extract(args.video, bbox, args.lang, args.step, out, debug=args.debug)
 
 
 if __name__ == "__main__":

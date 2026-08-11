@@ -1,4 +1,3 @@
-#!/home/levente/miniconda3/envs/tf21/bin/python
 """Review extracted subtitles: shows the middle frame of each subtitle entry."""
 import argparse
 import json
@@ -8,7 +7,7 @@ import numpy as np
 from PIL import ImageDraw, ImageFont, Image
 from tqdm import tqdm
 
-from common import WINDOW
+WINDOW = "VideoTools"
 
 _FONT = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 56)
 
