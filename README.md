@@ -5,10 +5,10 @@ A collection of Python scripts for video processing tasks.
 ## Requirements
 
 - Python 3.11
-- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`, `torch`, `torchvision`
+- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`, `torch`, `torchvision`, `pyannote.audio`
 
 ```bash
-pip install opencv-python easyocr Pillow python-Levenshtein tqdm torch torchvision
+pip install opencv-python easyocr Pillow python-Levenshtein tqdm torch torchvision pyannote.audio
 ```
 
 Also requires `ffmpeg` / `ffprobe` on `PATH`.
@@ -119,6 +119,37 @@ Removes hardcoded subtitles from a video using STTN (Spatial-Temporal Transforme
 ./subtitle_remover.py movie.mkv
 ./subtitle_remover.py movie.mkv --json custom.json --out clean.mkv
 ./subtitle_remover.py movie.mkv --dil-x 30 --dil-t 8
+```
+
+---
+
+### Speaker diarizer
+
+Assigns speaker labels to subtitle segments by running pyannote speaker diarization on the video audio and overlap-matching the resulting speaker turns to the subtitle timestamps. Rewrites the JSON in-place with a `speaker` field added to each entry.
+
+**Script:** `subtitle_diarizer.py`
+
+**Requires:** `HF_TOKEN` environment variable set to a HuggingFace token with access to `pyannote/speaker-diarization-3.1` and `pyannote/segmentation-3.0`.
+
+```bash
+./subtitle_diarizer.py <video> [--json FILE] [--num-speakers N] [--debug]
+```
+
+| Argument | Description |
+|---|---|
+| `video` | Input video file |
+| `--json` | JSON file from extractor (default: `<video>.json`) |
+| `--num-speakers N` | Expected number of speakers (optional hint for pyannote) |
+| `--debug` | Also write a speaker-tagged SRT as `<video>.speakers.srt` |
+
+Audio is extracted to `<video>.wav` next to the input file and reused on subsequent runs.
+
+**Examples:**
+
+```bash
+./subtitle_diarizer.py movie.mp4
+./subtitle_diarizer.py movie.mp4 --num-speakers 2 --debug
+./subtitle_diarizer.py movie.mp4 --json custom.json
 ```
 
 ---

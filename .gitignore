@@ -3,6 +3,7 @@ __pycache__
 *.mkv
 *.mp4
 *.srt
+*.wav
 *.json
 *.pth
 tmp_frames
