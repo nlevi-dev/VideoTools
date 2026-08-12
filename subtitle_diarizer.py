@@ -4,9 +4,13 @@ import json
 import os
 import subprocess
 
+from tqdm import tqdm
 from pyannote.audio import Pipeline
 
 from subtitle_extractor import write_srt
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_VIDEO = os.path.join(SCRIPT_DIR, "work", "video.mp4")
 
 
 def extract_audio(video_path: str) -> str:
@@ -34,7 +38,7 @@ def get_speaker(start_s: float, end_s: float, speaker_segments: list) -> str | N
 
 def main():
     parser = argparse.ArgumentParser(description="Assign speaker labels to subtitle JSON")
-    parser.add_argument("video", help="Input video file")
+    parser.add_argument("video", default=DEFAULT_VIDEO, nargs="?", help="Input video file")
     parser.add_argument("--json", default=None, help="JSON file (default: <video>.json)")
     parser.add_argument("--num-speakers", type=int, default=None,
                         help="Expected number of speakers (optional hint for pyannote)")
@@ -56,7 +60,19 @@ def main():
 
     print("Running diarization…")
     kwargs = {"num_speakers": args.num_speakers} if args.num_speakers else {}
-    diarization = pipeline(wav_path, **kwargs)
+    with tqdm(total=1000, unit="step", desc="Diarizing") as pbar:
+        last = 0
+        def _hook(*args, **kwargs):
+            nonlocal last
+            completed = kwargs.get("completed")
+            total = kwargs.get("total")
+            nonlocal last
+            if completed is not None and total:
+                pos = int(completed / total * 1000)
+                pbar.update(pos - last)
+                last = pos
+        diarization = pipeline(wav_path, hook=_hook, **kwargs)
+        pbar.update(1000 - last)
 
     annotation = (diarization.speaker_diarization
                   if hasattr(diarization, "speaker_diarization") else diarization)

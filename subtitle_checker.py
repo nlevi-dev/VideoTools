@@ -1,6 +1,7 @@
 """Review extracted subtitles: shows the middle frame of each subtitle entry."""
 import argparse
 import json
+import os
 
 import cv2
 import numpy as np
@@ -8,6 +9,9 @@ from PIL import ImageDraw, ImageFont, Image
 from tqdm import tqdm
 
 WINDOW = "VideoTools"
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_VIDEO = os.path.join(SCRIPT_DIR, "work", "video.mp4")
 
 _FONT = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 56)
 
@@ -46,13 +50,14 @@ def draw_bboxes(frame, ocr_bboxes: list, ox: int, oy: int):
         cv2.polylines(frame, [pts], isClosed=True, color=(0, 0, 255), thickness=2)
 
 
-def show(cap, sub, fps, ox, oy):
+def show(cap, sub, fps):
     mid_ms = (sub["start_ms"] + sub["end_ms"]) // 2
     cap.set(cv2.CAP_PROP_POS_FRAMES, int(mid_ms / 1000 * fps))
     ret, frame = cap.read()
     if not ret:
         return
-    draw_bboxes(frame, sub.get("ocr_bboxes", []), ox, oy)
+    crop = sub.get("crop_bbox", [0, 0, 0, 0])
+    draw_bboxes(frame, sub.get("ocr_bboxes", []), crop[0], crop[1])
     frame = draw_text(frame, sub["text"])
     cv2.putText(frame, "ENTER: next  BKSP: prev  Q: quit", (10, 25),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 2)
@@ -61,7 +66,7 @@ def show(cap, sub, fps, ox, oy):
 
 def main():
     parser = argparse.ArgumentParser(description="Review subtitle extraction results")
-    parser.add_argument("video", help="Input video file")
+    parser.add_argument("video", default=DEFAULT_VIDEO, nargs="?", help="Input video file")
     parser.add_argument("--json", default=None, help="JSON file (default: <video>.json)")
     args = parser.parse_args()
 
@@ -70,7 +75,6 @@ def main():
         data = json.load(f)
 
     subtitles = data["subtitles"]
-    ox, oy = data["crop_bbox"][0], data["crop_bbox"][1]
     total = len(subtitles)
 
     cap = cv2.VideoCapture(args.video)
@@ -80,7 +84,7 @@ def main():
 
     idx = 0
     pbar = tqdm(total=total, unit="sub")
-    show(cap, subtitles[idx], fps, ox, oy)
+    show(cap, subtitles[idx], fps)
 
     while True:
         key = cv2.waitKey(0) & 0xFF
@@ -90,14 +94,14 @@ def main():
             if idx < total - 1:
                 idx += 1
                 pbar.update(1)
-                show(cap, subtitles[idx], fps, ox, oy)
+                show(cap, subtitles[idx], fps)
             else:
                 break
         elif key == 8:  # BACKSPACE
             if idx > 0:
                 idx -= 1
                 pbar.update(-1)
-                show(cap, subtitles[idx], fps, ox, oy)
+                show(cap, subtitles[idx], fps)
 
     pbar.close()
     cap.release()

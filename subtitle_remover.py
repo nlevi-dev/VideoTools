@@ -15,6 +15,7 @@ from sttn.sttn_utils import Stack, ToTorchFormatTensor
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(SCRIPT_DIR, "sttn", "infer_model.pth")
+DEFAULT_VIDEO = os.path.join(SCRIPT_DIR, "work", "video.mp4")
 
 MODEL_W, MODEL_H = 640, 120
 NEIGHBOR_STRIDE = 5
@@ -35,16 +36,16 @@ def load_model(device):
 
 # ── mask building ──────────────────────────────────────────────────────────────
 
-def build_frame_masks(subtitles, crop_bbox, frame_count, fps,
+def build_frame_masks(subtitles, frame_count, fps,
                       dil_x=20, dil_y=10, dil_t=5, frame_h=None, frame_w=None):
     """Return a dict {frame_idx: mask_uint8} for frames that need inpainting."""
-    ox, oy = crop_bbox[0], crop_bbox[1]
     kernel = cv2.getStructuringElement(
         cv2.MORPH_RECT, (2 * dil_x + 1, 2 * dil_y + 1))
 
-    # build per-frame masks (sparse)
     raw: dict[int, np.ndarray] = {}
     for sub in subtitles:
+        crop = sub["crop_bbox"]  # [x, y, w, h]
+        ox, oy = crop[0], crop[1]
         start_f = int(sub["start_ms"] / 1000 * fps)
         end_f   = int(sub["end_ms"]   / 1000 * fps)
         mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
@@ -154,10 +155,10 @@ def open_ffmpeg_pipe(video_path, fps, frame_w, frame_h, out_path, codec):
 
 def main():
     parser = argparse.ArgumentParser(description="Remove burnt-in subtitles using STTN")
-    parser.add_argument("video")
+    parser.add_argument("video", default=DEFAULT_VIDEO, nargs="?")
     parser.add_argument("--json", default=None)
     parser.add_argument("--out", default=None)
-    parser.add_argument("--dil-x", type=int, default=20)
+    parser.add_argument("--dil-x", type=int, default=40)
     parser.add_argument("--dil-y", type=int, default=10)
     parser.add_argument("--dil-t", type=int, default=5)
     args = parser.parse_args()
@@ -169,7 +170,6 @@ def main():
     with open(json_path, encoding="utf-8") as f:
         data = json.load(f)
     subtitles = data["subtitles"]
-    crop_bbox = data["crop_bbox"]
 
     cap = cv2.VideoCapture(args.video)
     fps     = cap.get(cv2.CAP_PROP_FPS)
@@ -179,7 +179,7 @@ def main():
     cap.release()
 
     print("Building masks…")
-    masks = build_frame_masks(subtitles, crop_bbox, total, fps,
+    masks = build_frame_masks(subtitles, total, fps,
                               args.dil_x, args.dil_y, args.dil_t, frame_h, frame_w)
     inpaint_set = set(masks.keys())
     print(f"Frames to inpaint: {len(inpaint_set)} / {total}")
