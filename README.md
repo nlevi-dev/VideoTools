@@ -5,10 +5,10 @@ A collection of Python scripts for video processing tasks.
 ## Requirements
 
 - Python 3.11
-- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`, `torch`, `torchvision`, `pyannote.audio`
+- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`, `torch`, `torchvision`, `pyannote.audio`, `PyQt6`
 
 ```bash
-pip install opencv-python easyocr Pillow python-Levenshtein tqdm torch torchvision pyannote.audio
+pip install opencv-python easyocr Pillow python-Levenshtein tqdm torch torchvision pyannote.audio PyQt6
 ```
 
 Also requires `ffmpeg` / `ffprobe` on `PATH`.
@@ -91,6 +91,55 @@ Opens each subtitle entry at its middle frame with the extracted text overlaid i
 ```bash
 ./subtitle_checker.py movie.mkv
 ./subtitle_checker.py movie.mkv --json custom.json
+```
+
+---
+
+### Subtitle refiner
+
+Interactively review and edit the JSON produced by the extractor and diarizer. Scrub through the video, edit subtitle text and speaker labels, and snap chunk boundaries to the exact frame.
+
+**Script:** `subtitle_refiner.py`
+
+```bash
+./subtitle_refiner.py <video> [--json FILE]
+```
+
+| Argument | Description |
+|---|---|
+| `video` | Input video file (default: `work/video.mp4`) |
+| `--json` | JSON file from extractor (default: `<video>.json`) |
+
+**Layout:**
+- Left: video frame with subtitle text and OCR bounding boxes overlaid, seekbar (zoomed to the visible timeline window), subtitle timeline bar, current time
+- Right: boundary preview frame, subtitle text editor, speaker editor, speaker occurrence counts, key reference
+
+**Timeline:** colored by speaker (grey if no speaker data). Scroll wheel to zoom, click to seek to the start of a chunk. The seekbar range tracks the visible timeline window.
+
+**Boundary preview:** when inside a subtitle chunk, shows the adjacent frame one step outside the current position — `pos − 1f` in the first half of the chunk, `pos + 1f` in the second half — with its own subtitle overlay, useful for verifying boundary placement.
+
+**Keyboard shortcuts:**
+
+| Key | Action |
+|---|---|
+| N | Jump to current chunk's end, or next chunk's start |
+| B | Jump to current chunk's start, or previous chunk's end |
+| H / J | Seek −1 / +1 frame |
+| Y / U | Seek −1 / +1 second |
+| G | Snap current/last chunk's **end** to current position |
+| K | Snap current/next chunk's **start** to current position |
+| M | Snap the nearest chunk boundary (any start or end) to current position |
+| Ctrl+Z | Undo last snap (unlimited depth) |
+| Ctrl+S | Save — overwrites the JSON and exports the SRT |
+| Escape | Quit |
+
+Snapping a start boundary automatically stores `pos − 1 frame` to compensate for the 1-frame visual offset applied on display.
+
+**Examples:**
+
+```bash
+./subtitle_refiner.py movie.mkv
+./subtitle_refiner.py movie.mkv --json custom.json
 ```
 
 ---
