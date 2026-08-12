@@ -95,10 +95,14 @@ class TimelineWidget(QWidget):
     # ── events ─────────────────────────────────────────────────────────────────
 
     def wheelEvent(self, e):
-        factor = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
-        pivot_ms = self._x_to_ms(e.position().x())
-        self.zoom = max(1.0, min(self.zoom * factor, self.duration_ms / 100))
-        self.pan_ms = pivot_ms - e.position().x() / self.width() * self._visible_ms()
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            factor = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+            pivot_ms = self._x_to_ms(e.position().x())
+            self.zoom = max(1.0, min(self.zoom * factor, self.duration_ms / 100))
+            self.pan_ms = pivot_ms - e.position().x() / self.width() * self._visible_ms()
+        else:
+            delta = self._visible_ms() * 0.1 * (-1 if e.angleDelta().y() > 0 else 1)
+            self.pan_ms += delta
         self._clamp_pan()
         self.window().sync_seekbar_range()
         self.update()
@@ -107,12 +111,12 @@ class TimelineWidget(QWidget):
         if e.button() == Qt.MouseButton.LeftButton:
             ms = int(self._x_to_ms(e.position().x()))
             ms = max(0, min(ms, self.duration_ms))
-            # find chunk start
+            target_ms = ms
             for sub in self.subtitles:
                 if sub["start_ms"] <= ms <= sub["end_ms"]:
-                    ms = sub["start_ms"]
+                    target_ms = sub["start_ms"] + self.window()._one_frame_ms()
                     break
-            self.window().seek_to(ms)
+            self.window().seek_to(target_ms)
 
     # ── paint ──────────────────────────────────────────────────────────────────
 
@@ -220,12 +224,14 @@ class RefinerWindow(QMainWindow):
         self.pos_ms   = 0
         self._current_idx: int | None = None   # subtitle index being edited
         self._ignore_edit = False
-        self._snap_undo: list[tuple[int, str, int]] = []  # (sub_idx, 'start_ms'|'end_ms', old_val)
+        self._snap_undo: list[tuple] = []  # (sub_idx, 'start_ms'|'end_ms', old_val) or ('delete', sub_idx, sub_dict)
+
+        self._cursor_pos: tuple[int, int] | None = None
 
         self._build_ui()
         self._build_shortcuts()
         self._update_speaker_summary()
-        self.seek_to(0)
+        self.seek_to(self._data.get("last_pos_ms", 0))
         self.setWindowTitle(f"Subtitle Refiner — {os.path.basename(json_path)}")
 
     # ── data ───────────────────────────────────────────────────────────────────
@@ -241,6 +247,7 @@ class RefinerWindow(QMainWindow):
                 self.speaker_index[sp] = len(self.speaker_index)
 
     def _save(self):
+        self._data["last_pos_ms"] = self.pos_ms
         with open(self.json_path, "w", encoding="utf-8") as f:
             json.dump(self._data, f, ensure_ascii=False, indent=2)
         srt_path = self.json_path.rsplit(".", 1)[0] + ".srt"
@@ -261,6 +268,8 @@ class RefinerWindow(QMainWindow):
         lv.setSpacing(4)
 
         self.video_label = VideoLabel()
+        self.video_label.setMouseTracking(True)
+        self.video_label.mouseMoveEvent = self._on_video_mouse_move
         lv.addWidget(self.video_label)
 
         self.seekbar = QSlider(Qt.Orientation.Horizontal)
@@ -273,7 +282,7 @@ class RefinerWindow(QMainWindow):
         self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
         lv.addWidget(self.timeline)
 
-        self.time_label = QLabel("00:00:00.000")
+        self.time_label = QLabel("00:00:00.000  (0.0%)  [-, -]")
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lv.addWidget(self.time_label)
 
@@ -299,12 +308,20 @@ class RefinerWindow(QMainWindow):
         self.text_edit = QTextEdit()
         self.text_edit.setMaximumHeight(120)
         self.text_edit.textChanged.connect(self._on_text_changed)
+        self.text_edit.installEventFilter(self)
         rv.addWidget(self.text_edit)
 
         rv.addWidget(QLabel("Speaker:"))
         self.speaker_edit = QLineEdit()
         self.speaker_edit.textChanged.connect(self._on_speaker_changed)
+        self.speaker_edit.returnPressed.connect(self.video_label.setFocus)
         rv.addWidget(self.speaker_edit)
+
+        from PyQt6.QtWidgets import QPushButton
+        self.delete_btn = QPushButton("Delete subtitle")
+        self.delete_btn.setEnabled(False)
+        self.delete_btn.clicked.connect(self._delete_current)
+        rv.addWidget(self.delete_btn)
 
         rv.addWidget(QLabel("Speaker counts:"))
         self.speaker_summary = QTextEdit()
@@ -399,7 +416,30 @@ class RefinerWindow(QMainWindow):
         m = (ms % 3_600_000) // 60_000
         s = (ms % 60_000) // 1000
         ms_r = ms % 1000
-        self.time_label.setText(f"{h:02}:{m:02}:{s:02}.{ms_r:03}")
+        pos = f"{self._cursor_pos[0]}, {self._cursor_pos[1]}" if self._cursor_pos else "-, -"
+        self.time_label.setText(f"{h:02}:{m:02}:{s:02}.{ms_r:03}  ({ms / self.duration_ms * 100:.1f}%)  [{pos}]")
+
+    def _on_video_mouse_move(self, e):
+        # map widget coords to video pixel coords
+        pix = self.video_label._pixmap_raw
+        if pix is None:
+            return
+        lw, lh = self.video_label.width(), self.video_label.height()
+        pw = pix.width() * lh / pix.height() if pix.width() * lh > pix.height() * lw else lw
+        ph = pix.height() * lw / pix.width() if pix.width() * lh > pix.height() * lw else lh
+        if pix.width() * lh <= pix.height() * lw:
+            pw, ph = lw, pix.height() * lw / pix.width()
+        else:
+            pw, ph = pix.width() * lh / pix.height(), lh
+        ox = (lw - pw) / 2
+        oy = (lh - ph) / 2
+        mx = (e.position().x() - ox) / pw * pix.width()
+        my = (e.position().y() - oy) / ph * pix.height()
+        if 0 <= mx < pix.width() and 0 <= my < pix.height():
+            self._cursor_pos = (int(mx), int(my))
+        else:
+            self._cursor_pos = None
+        self._update_time_label(self.pos_ms)
 
     # ── subtitle selection / editing ───────────────────────────────────────────
 
@@ -494,18 +534,32 @@ class RefinerWindow(QMainWindow):
             return
         self._current_idx = idx
         self._ignore_edit = True
+        enabled = idx is not None
+        self.text_edit.setEnabled(enabled)
+        self.speaker_edit.setEnabled(enabled)
+        self.delete_btn.setEnabled(enabled)
         if idx is not None:
             sub = self.subtitles[idx]
             self.text_edit.setPlainText(sub["text"])
             self.speaker_edit.setText(sub.get("speaker") or "")
-            self.text_edit.setEnabled(True)
-            self.speaker_edit.setEnabled(True)
         else:
             self.text_edit.setPlainText("")
             self.speaker_edit.setText("")
-            self.text_edit.setEnabled(False)
-            self.speaker_edit.setEnabled(False)
         self._ignore_edit = False
+
+    def _delete_current(self):
+        if self._current_idx is None:
+            return
+        idx = self._current_idx
+        sub = self.subtitles[idx]
+        self._snap_undo.append(("delete", idx, sub))
+        self.subtitles.pop(idx)
+        self._current_idx = None
+        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
+        self._update_speaker_summary()
+        self.seek_to(self.pos_ms)
+        print(f"Deleted [{idx}] '{sub['text']}'")
+        self.setWindowTitle(f"Subtitle Refiner — {os.path.basename(self.json_path)} *")
 
     def _on_text_changed(self):
         if self._ignore_edit or self._current_idx is None:
@@ -543,16 +597,17 @@ class RefinerWindow(QMainWindow):
     def _hotkey_n(self):
         """Jump to current chunk's end, or next chunk's start."""
         ms = self.pos_ms
+        ofm = self._one_frame_ms()
         for sub in self.subtitles:
-            if sub["start_ms"] <= ms <= sub["end_ms"]:
+            if sub["start_ms"] + ofm <= ms <= sub["end_ms"]:
                 threshold = sub["end_ms"] - (sub["end_ms"] - sub["start_ms"]) * 0.05
                 if ms >= threshold:
                     break  # treat as "at end", fall through to next chunk
                 self.seek_to(sub["end_ms"])
                 return
         for sub in self.subtitles:
-            if sub["start_ms"] > ms:
-                self.seek_to(sub["start_ms"] + self._one_frame_ms())
+            if sub["start_ms"] >= ms:
+                self.seek_to(sub["start_ms"] + ofm)
                 return
 
     def _hotkey_b(self):
@@ -629,12 +684,27 @@ class RefinerWindow(QMainWindow):
     def _hotkey_undo(self):
         if not self._snap_undo:
             return
-        idx, field, old_val = self._snap_undo.pop()
-        self.subtitles[idx][field] = old_val
+        entry = self._snap_undo.pop()
+        if entry[0] == "delete":
+            _, idx, sub = entry
+            self.subtitles.insert(idx, sub)
+            self._update_speaker_summary()
+            print(f"Undo delete [{idx}] '{sub['text']}'")
+        else:
+            idx, field, old_val = entry
+            self.subtitles[idx][field] = old_val
+            print(f"Undo [{idx}] {field} → {old_val} ms")
         self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
         self.seek_to(self.pos_ms)
-        print(f"Undo [{idx}] {field} → {old_val} ms")
         self.setWindowTitle(f"Subtitle Refiner — {os.path.basename(self.json_path)} *")
+
+    def eventFilter(self, obj, e):
+        from PyQt6.QtCore import QEvent
+        if obj is self.text_edit and e.type() == QEvent.Type.KeyPress:
+            if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.video_label.setFocus()
+                return True
+        return super().eventFilter(obj, e)
 
     def closeEvent(self, e):
         self.cap.release()

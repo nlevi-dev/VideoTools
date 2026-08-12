@@ -195,6 +195,14 @@ def normalise(text: str, langs: list[str]) -> str:
         text = re.sub(r"\beeu\b", "e eu", text)
         text = re.sub(r"\bEvocê\b", "E você", text)
         text = re.sub(r"\bevocê\b", "e você", text)
+        text = re.sub(r"\bEo\b", "E o", text)
+        text = re.sub(r"\beo\b", "e o", text)
+        text = re.sub(r"\bE0\b", "E o", text)
+        text = re.sub(r"\be0\b", "e o", text)
+        text = re.sub(r"\bEnesse\b", "E nesse", text)
+        text = re.sub(r"\benesse\b", "e nesse", text)
+        text = re.sub(r"\bEao\b", "E ao", text)
+        text = re.sub(r"\beao\b", "e ao", text)
         text = _STANDALONE_ZERO.sub(lambda m: _replace_zero(m, text), text)
     return text
 
