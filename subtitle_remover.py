@@ -2,9 +2,7 @@
 import argparse
 import json
 import os
-import shutil
 import subprocess
-import sys
 
 import cv2
 import numpy as np
@@ -17,7 +15,6 @@ from sttn.sttn_utils import Stack, ToTorchFormatTensor
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(SCRIPT_DIR, "sttn", "infer_model.pth")
-TMP_DIR = os.path.join(SCRIPT_DIR, "tmp_frames")
 
 MODEL_W, MODEL_H = 640, 120
 NEIGHBOR_STRIDE = 5
@@ -125,21 +122,6 @@ def mask_strip_bounds(mask: np.ndarray, frame_h: int, frame_w: int):
     return y0, y1
 
 
-# ── disk space check ───────────────────────────────────────────────────────────
-
-def check_disk_space(frame_count, frame_h, frame_w):
-    bytes_per_frame = frame_w * frame_h * 3  # raw BGR
-    approx_gb = frame_count * bytes_per_frame / 1024**3
-    stat = shutil.disk_usage(SCRIPT_DIR)
-    free_gb = stat.free / 1024**3
-    print(f"Estimated tmp frames size: {approx_gb:.1f} GB  |  Free disk: {free_gb:.1f} GB")
-    if approx_gb > free_gb * 0.9:
-        print(f"WARNING: not enough disk space (need ~{approx_gb:.1f} GB, have {free_gb:.1f} GB free)")
-        ans = input("Continue anyway? [y/N] ").strip().lower()
-        if ans != "y":
-            sys.exit(1)
-
-
 # ── ffmpeg helpers ─────────────────────────────────────────────────────────────
 
 def get_video_codec(video_path):
@@ -150,19 +132,22 @@ def get_video_codec(video_path):
     return result.stdout.strip() or "libx264"
 
 
-def reassemble(video_path, fps, out_path, codec):
+def open_ffmpeg_pipe(video_path, fps, frame_w, frame_h, out_path, codec):
     codec_map = {"h264": "libx264", "hevc": "libx265", "vp9": "libvpx-vp9"}
     enc = codec_map.get(codec, "libx264")
-    subprocess.run([
+    return subprocess.Popen([
         "ffmpeg", "-y",
-        "-framerate", str(fps),
-        "-i", os.path.join(TMP_DIR, "%08d.png"),
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-s", f"{frame_w}x{frame_h}",
+        "-r", str(fps),
+        "-i", "pipe:0",
         "-i", video_path,
         "-map", "0:v", "-map", "1:a?",
         "-c:v", enc, "-crf", "18", "-preset", "slow",
         "-c:a", "copy",
         out_path,
-    ], check=True)
+    ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ── main ───────────────────────────────────────────────────────────────────────
@@ -193,8 +178,6 @@ def main():
     frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
 
-    check_disk_space(total, frame_h, frame_w)
-
     print("Building masks…")
     masks = build_frame_masks(subtitles, crop_bbox, total, fps,
                               args.dil_x, args.dil_y, args.dil_t, frame_h, frame_w)
@@ -205,11 +188,11 @@ def main():
     print(f"Loading STTN model on {device}…")
     model = load_model(device)
 
-    os.makedirs(TMP_DIR, exist_ok=True)
-    cap = cv2.VideoCapture(args.video)
+    codec = get_video_codec(args.video)
+    print(f"Encoding with codec {codec} → {out_path}")
+    ffmpeg_proc = open_ffmpeg_pipe(args.video, fps, frame_w, frame_h, out_path, codec)
 
     def flush_batch(batch_fis, batch_frames):
-        """Inpaint a batch and write all frames (inpainted or plain) to TMP_DIR."""
         union_mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
         for fi in batch_fis:
             union_mask = cv2.bitwise_or(union_mask, masks[fi])
@@ -218,7 +201,6 @@ def main():
         if bounds is not None:
             y0, y1 = bounds
             frames_scaled = [cv2.resize(f[y0:y1], (MODEL_W, MODEL_H)) for f in batch_frames]
-            # sub-progress bar counts neighbor-stride steps (each covers ~2*NEIGHBOR_STRIDE+1 frames)
             n_steps = len(range(0, len(frames_scaled), NEIGHBOR_STRIDE))
             with tqdm(total=n_steps, unit="step", desc=f"  inpainting {len(batch_fis)} frames",
                       leave=False, position=1) as sub_pbar:
@@ -231,47 +213,44 @@ def main():
                     m = masks[fi][y0:y1, :, np.newaxis].astype(np.float32) / 255.0
                     frame = frame.copy()
                     frame[y0:y1] = (m * comp + (1 - m) * frame[y0:y1]).astype(np.uint8)
-                cv2.imwrite(os.path.join(TMP_DIR, f"{fi:08d}.png"), frame)
+                ffmpeg_proc.stdin.write(frame.tobytes())
         else:
-            for fi, frame in zip(batch_fis, batch_frames):
-                cv2.imwrite(os.path.join(TMP_DIR, f"{fi:08d}.png"), frame)
+            for frame in batch_frames:
+                ffmpeg_proc.stdin.write(frame.tobytes())
 
-    # ── single pass: read → batch inpaint → write ──────────────────────────────
+    # ── single pass: read → batch inpaint → pipe ───────────────────────────────
     batch_fis: list[int] = []
     batch_frames: list = []
 
-    with tqdm(total=total, unit="frame", desc="Processing") as pbar:
-        for fi in range(total):
-            ret, frame = cap.read()
-            if not ret:
-                break
+    cap = cv2.VideoCapture(args.video)
+    try:
+        with tqdm(total=total, unit="frame", desc="Processing") as pbar:
+            for fi in range(total):
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-            if fi in inpaint_set:
-                batch_fis.append(fi)
-                batch_frames.append(frame)
-                if len(batch_fis) == BATCH_SIZE:
-                    flush_batch(batch_fis, batch_frames)
-                    batch_fis, batch_frames = [], []
-            else:
-                # flush any pending inpaint batch before writing plain frame
-                if batch_fis:
-                    flush_batch(batch_fis, batch_frames)
-                    batch_fis, batch_frames = [], []
-                cv2.imwrite(os.path.join(TMP_DIR, f"{fi:08d}.png"), frame)
+                if fi in inpaint_set:
+                    batch_fis.append(fi)
+                    batch_frames.append(frame)
+                    if len(batch_fis) == BATCH_SIZE:
+                        flush_batch(batch_fis, batch_frames)
+                        batch_fis, batch_frames = [], []
+                else:
+                    if batch_fis:
+                        flush_batch(batch_fis, batch_frames)
+                        batch_fis, batch_frames = [], []
+                    ffmpeg_proc.stdin.write(frame.tobytes())
 
-            pbar.update(1)
+                pbar.update(1)
 
-        if batch_fis:
-            flush_batch(batch_fis, batch_frames)
+            if batch_fis:
+                flush_batch(batch_fis, batch_frames)
+    finally:
+        cap.release()
+        ffmpeg_proc.stdin.close()
+        ffmpeg_proc.wait()
 
-    cap.release()
-
-    # ── reassemble ─────────────────────────────────────────────────────────────
-    codec = get_video_codec(args.video)
-    print(f"Reassembling with codec {codec} → {out_path}")
-    reassemble(args.video, fps, out_path, codec)
-
-    shutil.rmtree(TMP_DIR)
     print("Done.")
 
 
