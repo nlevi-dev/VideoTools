@@ -1,5 +1,6 @@
 """Generate an agent instruction file for speaker identification."""
 import argparse
+import subprocess
 import os
 import re
 
@@ -47,6 +48,7 @@ def fetch_tmdb(url: str) -> tuple[str, list[str]]:
 # ── markdown generation ────────────────────────────────────────────────────────
 
 def write_md(title: str | None, characters: list[str]):
+    python = subprocess.check_output(["which", "python"], text=True).strip()
     title_line = f'**Title:** {title}' if title else '_No title provided._'
     if characters:
         char_block = "\n".join(f"- {c}" for c in characters)
@@ -79,7 +81,7 @@ All tools are Python scripts located next to this file. Run them from the projec
 ### Get a chunk
 
 ```
-python subtitle_identify_speaker_get_chunk.py <chunk_idx>
+{python} subtitle_identify_speaker_get_chunk.py <chunk_idx>
 ```
 
 Prints the subtitles for the Nth 5-minute window, one line per subtitle entry:
@@ -93,16 +95,16 @@ If `chunk_idx` is out of range, the script exits with an error — that means yo
 ### Submit speaker names for a chunk
 
 ```
-python subtitle_identify_speaker_submit_chunk.py <chunk_idx> <name1,name2,...>
+{python} subtitle_identify_speaker_submit_chunk.py <chunk_idx> <name1|name2|...>
 ```
 
-The comma-separated name list **must have exactly as many entries as there are subtitle lines in that chunk** (as printed by get_chunk). Names are written to the `speaker_name` field in the JSON. If the count doesn't match, the script exits with an error.
+The pipe-separated name list **must have exactly as many entries as there are subtitle lines in that chunk** (as printed by get_chunk). Names are written to the `speaker_name` field in the JSON. If the count doesn't match, the script exits with an error.
 
 ## Workflow
 
-1. Start with chunk 0: `python subtitle_identify_speaker_get_chunk.py 0`
+1. Start with chunk 0: `{python} subtitle_identify_speaker_get_chunk.py 0`
 2. Read the dialogue, reason about who is speaking each line given the film context.
-3. Submit your labels: `python subtitle_identify_speaker_submit_chunk.py 0 Name A,Name B,Name A,...`
+3. Submit your labels: `{python} subtitle_identify_speaker_submit_chunk.py 0 Name A|Name B|Name A|...`
 4. Move to the next chunk and repeat.
 5. When get_chunk reports no more chunks, you are done.
 

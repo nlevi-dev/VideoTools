@@ -8,3 +8,4 @@ __pycache__
 *.pth
 tmp_frames
 subtitle_identify_speaker_agent.md
+subtitle_translate_agent.md

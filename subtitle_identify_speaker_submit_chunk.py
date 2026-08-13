@@ -12,7 +12,7 @@ def main():
     if len(sys.argv) != 3:
         sys.exit("Usage: subtitle_identify_speaker_submit_chunk.py <chunk_idx> <name1,name2,...>")
     idx = int(sys.argv[1])
-    names = sys.argv[2].split(",")
+    names = sys.argv[2].split("|")
 
     with open(JSON_PATH, encoding="utf-8") as f:
         data = json.load(f)
