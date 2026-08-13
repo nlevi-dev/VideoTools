@@ -17,16 +17,41 @@ Also requires `ffmpeg` / `ffprobe` on `PATH`.
 
 ## Tools
 
+### Video encoder
+
+Encodes (and optionally slices) an input video into `work/video.mp4` for use by all other tools.
+
+**Script:** `video_in_encoder.py`
+
+```bash
+python video_in_encoder.py <video> [--start HH:MM:SS] [--end HH:MM:SS]
+```
+
+| Argument | Description |
+|---|---|
+| `video` | Input video file |
+| `--start HH:MM:SS` | Start time (default: beginning) |
+| `--end HH:MM:SS` | End time (default: end of file) |
+
+Uses CUDA hardware acceleration (`h264_nvenc`) if available, otherwise falls back to `libx264`. Output is always `work/video.mp4` relative to the script.
+
+**Examples:**
+
+```bash
+python video_in_encoder.py movie.mkv
+python video_in_encoder.py movie.mkv --start 00:05:00 --end 01:20:00
+```
+
+---
+
 ### Burnt-in subtitle extractor
 
 Extracts hardcoded (burnt-in) subtitles from a video using OCR and saves them as SRT + JSON.
 
-**Scripts:** `subtitle_extractor.py`, `subtitle_checker.py`
-
-#### Extraction
+**Script:** `subtitle_extractor.py`
 
 ```bash
-./subtitle_extractor.py <video> [--bbox X Y W H FROM_MS TO_MS] [--lang LANG [LANG ...]] [--step N] [--out OUTPUT.srt]
+python subtitle_extractor.py <video> [--bbox X Y W H FROM_MS TO_MS] [--lang LANG [LANG ...]] [--step N] [--out OUTPUT.srt]
 ```
 
 | Argument | Description |
@@ -49,13 +74,13 @@ If `--bbox` is omitted, an interactive window opens where you can seek through t
 
 The committed `--bbox` arguments are printed to the terminal so you can reuse them.
 
-**Output:** `<video>.srt` and `<video>.json`. The JSON contains the same entries as the SRT plus the OCR bounding boxes and the per-subtitle crop region, and is used by the checker and remover.
+**Output:** `<video>.srt` and `<video>.json`. The JSON contains the same entries as the SRT plus the OCR bounding boxes and the per-subtitle crop region, and is used by the checker, refiner, and remover.
 
 **Processing pipeline:**
 - OCR is run on the active crop region for each sampled frame via EasyOCR; frames outside all defined time ranges are skipped
 - All OCR bounding boxes are kept for masking; only detections tall enough (global 20th-percentile height filter) contribute to the subtitle text
 - Text is normalised: `;`→`,`, `:`→`.`, non-alphanumeric/punctuation stripped, spaces before punctuation removed
-- Language-specific rules (currently Portuguese `pt`): `Eeu`→`E eu`, `eeu`→`e eu`, `Evocê`→`E você`, `evocê`→`e você`, standalone `0` replaced with `O` or `o` depending on sentence position
+- Language-specific rules (currently Portuguese `pt`): various common OCR join errors corrected, standalone `0` replaced with `O` or `o` depending on sentence position
 - Consecutive frames with identical text are deduplicated into a single timed segment
 - Similar segments (Levenshtein distance ≤ `min(max(3, len // 4), 12)`) are collapsed, with short blank gaps of up to 5 frames bridged
 - Segments shorter than 500 ms are dropped
@@ -64,33 +89,46 @@ The committed `--bbox` arguments are printed to the terminal so you can reuse th
 
 ```bash
 # Interactive bbox selection, Portuguese
-./subtitle_extractor.py movie.mkv --lang pt
+python subtitle_extractor.py work/video.mp4 --lang pt
 
 # Single known bbox covering the full video, sample every 3rd frame
-./subtitle_extractor.py movie.mkv --bbox 100 820 1720 120 0 9999999 --lang pt --step 3
+python subtitle_extractor.py work/video.mp4 --bbox 100 820 1720 120 0 9999999 --lang pt --step 3
 
 # Two regions for different parts of the video
-./subtitle_extractor.py movie.mkv --bbox 100 820 1720 120 0 180000 --bbox 100 900 1720 120 180000 9999999 --lang pt
+python subtitle_extractor.py work/video.mp4 --bbox 100 820 1720 120 0 180000 --bbox 100 900 1720 120 180000 9999999 --lang pt
 
 # Dump raw pre-collapse segments for inspection
-./subtitle_extractor.py movie.mkv --bbox 100 820 1720 120 0 9999999 --lang pt --debug
+python subtitle_extractor.py work/video.mp4 --bbox 100 820 1720 120 0 9999999 --lang pt --debug
 
 # Re-run collapse+filter on a debug JSON without re-doing OCR
-./subtitle_extractor.py --debug_in movie.debug.json
-./subtitle_extractor.py movie.mkv --debug_in movie.debug.json  # reads fps from video
+python subtitle_extractor.py --debug_in movie.debug.json
+python subtitle_extractor.py work/video.mp4 --debug_in movie.debug.json  # reads fps from video
 ```
 
-#### Review
+---
+
+### Subtitle checker
+
+Reviews extracted subtitles by showing the middle frame of each subtitle entry with the extracted text and OCR bounding boxes overlaid.
+
+**Script:** `subtitle_checker.py`
 
 ```bash
-./subtitle_checker.py <video> [--json FILE]
+python subtitle_checker.py <video> [--json FILE]
 ```
 
-Opens each subtitle entry at its middle frame with the extracted text overlaid in red and the OCR detection boxes drawn. Navigate with ENTER (next), BACKSPACE (previous), Q or ENTER on the last entry to quit. Progress is shown in the terminal via tqdm.
+| Argument | Description |
+|---|---|
+| `video` | Input video file (default: `work/video.mp4`) |
+| `--json` | JSON file from extractor (default: `<video>.json`) |
+
+Navigate with **ENTER** (next), **BACKSPACE** (previous), **Q** or **ENTER** on the last entry to quit. Progress is shown via tqdm.
+
+**Examples:**
 
 ```bash
-./subtitle_checker.py movie.mkv
-./subtitle_checker.py movie.mkv --json custom.json
+python subtitle_checker.py work/video.mp4
+python subtitle_checker.py work/video.mp4 --json custom.json
 ```
 
 ---
@@ -102,7 +140,7 @@ Interactively review and edit the JSON produced by the extractor and diarizer. S
 **Script:** `subtitle_refiner.py`
 
 ```bash
-./subtitle_refiner.py <video> [--json FILE]
+python subtitle_refiner.py <video> [--json FILE]
 ```
 
 | Argument | Description |
@@ -111,10 +149,12 @@ Interactively review and edit the JSON produced by the extractor and diarizer. S
 | `--json` | JSON file from extractor (default: `<video>.json`) |
 
 **Layout:**
-- Left: video frame with subtitle text and OCR bounding boxes overlaid, seekbar (zoomed to the visible timeline window), subtitle timeline bar, current time
-- Right: boundary preview frame, subtitle text editor, speaker editor, speaker occurrence counts, key reference
+- Left: video frame with subtitle text and OCR bounding boxes overlaid, seekbar (zoomed to the visible timeline window), subtitle timeline bar, current time and cursor position
+- Right: boundary preview frame, subtitle text editor, speaker editor, speaker/speaker_name field toggle, delete button, speaker occurrence counts, key reference
 
 **Timeline:** colored by speaker (grey if no speaker data). Scroll wheel to zoom, click to seek to the start of a chunk. The seekbar range tracks the visible timeline window.
+
+**Speaker field toggle:** checkbox to switch between editing/displaying the `speaker` field (raw diarization labels, e.g. `SPEAKER_00`) and the `speaker_name` field (human-readable names assigned by the speaker identification agent). Affects the edit field, timeline color coding, and speaker counts.
 
 **Boundary preview:** when inside a subtitle chunk, shows the adjacent frame one step outside the current position — `pos − 1f` in the first half of the chunk, `pos + 1f` in the second half — with its own subtitle overlay, useful for verifying boundary placement.
 
@@ -129,7 +169,7 @@ Interactively review and edit the JSON produced by the extractor and diarizer. S
 | G | Snap current/last chunk's **end** to current position |
 | K | Snap current/next chunk's **start** to current position |
 | M | Snap the nearest chunk boundary (any start or end) to current position |
-| Ctrl+Z | Undo last snap (unlimited depth) |
+| Ctrl+Z | Undo last snap or delete (unlimited depth) |
 | Ctrl+S | Save — overwrites the JSON and exports the SRT |
 | Escape | Quit |
 
@@ -138,8 +178,8 @@ Snapping a start boundary automatically stores `pos − 1 frame` to compensate f
 **Examples:**
 
 ```bash
-./subtitle_refiner.py movie.mkv
-./subtitle_refiner.py movie.mkv --json custom.json
+python subtitle_refiner.py work/video.mp4
+python subtitle_refiner.py work/video.mp4 --json custom.json
 ```
 
 ---
@@ -153,7 +193,7 @@ Removes hardcoded subtitles from a video using STTN (Spatial-Temporal Transforme
 **Requires:** `sttn/infer_model.pth` — copy from your STTN model source (gitignored).
 
 ```bash
-./subtitle_remover.py <video> [--json FILE] [--out FILE] [--dil-x N] [--dil-y N] [--dil-t N]
+python subtitle_remover.py <video> [--json FILE] [--out FILE] [--dil-x N] [--dil-y N] [--dil-t N]
 ```
 
 | Argument | Description |
@@ -166,33 +206,32 @@ Removes hardcoded subtitles from a video using STTN (Spatial-Temporal Transforme
 | `--dil-t N` | Temporal mask dilation in frames (default: `5`) |
 
 **Processing pipeline:**
-- Per-frame masks are built from the per-subtitle OCR bounding boxes (each subtitle carries its own crop region), dilated spatially (40 px horizontal, 10 px vertical by default) and temporally (±5 frames by default)
-- Frames are read sequentially; frames needing inpainting are batched in groups of 50
+- Per-frame masks are built from the per-subtitle OCR bounding boxes, dilated spatially and temporally
+- Frames needing inpainting are batched in groups of 50
 - Each batch is inpainted with STTN: the frame strip covering the subtitle region is scaled to 640×120, processed by the transformer, then blended back using the per-frame mask
-- A sub progress bar tracks the STTN inference steps within each batch
 - Inpainted frames are piped directly to ffmpeg; plain frames are written straight through
 - ffmpeg re-encodes video using the original codec with audio copied
 
 **Examples:**
 
 ```bash
-./subtitle_remover.py movie.mkv
-./subtitle_remover.py movie.mkv --json custom.json --out clean.mkv
-./subtitle_remover.py movie.mkv --dil-x 30 --dil-t 8
+python subtitle_remover.py work/video.mp4
+python subtitle_remover.py work/video.mp4 --json custom.json --out clean.mkv
+python subtitle_remover.py work/video.mp4 --dil-x 30 --dil-t 8
 ```
 
 ---
 
 ### Speaker diarizer
 
-Assigns speaker labels to subtitle segments by running pyannote speaker diarization on the video audio and overlap-matching the resulting speaker turns to the subtitle timestamps. Rewrites the JSON in-place with a `speaker` field added to each entry.
+Assigns speaker labels to subtitle segments by running pyannote speaker diarization on the video audio and overlap-matching the resulting speaker turns to the subtitle timestamps. Writes a `speaker` field to each entry in the JSON.
 
 **Script:** `subtitle_diarizer.py`
 
 **Requires:** `HF_TOKEN` environment variable set to a HuggingFace token with access to `pyannote/speaker-diarization-3.1` and `pyannote/segmentation-3.0`.
 
 ```bash
-./subtitle_diarizer.py <video> [--json FILE] [--num-speakers N] [--debug]
+python subtitle_diarizer.py <video> [--json FILE] [--num-speakers N] [--debug]
 ```
 
 | Argument | Description |
@@ -202,46 +241,98 @@ Assigns speaker labels to subtitle segments by running pyannote speaker diarizat
 | `--num-speakers N` | Expected number of speakers (optional hint for pyannote) |
 | `--debug` | Also write a speaker-tagged SRT as `<video>.speakers.srt` |
 
-Audio is extracted to `<video>.wav` next to the input file and reused on subsequent runs. Diarization progress is shown via tqdm.
+Audio is extracted to `<video>.wav` next to the input file and reused on subsequent runs.
 
 **Examples:**
 
 ```bash
-./subtitle_diarizer.py movie.mp4
-./subtitle_diarizer.py movie.mp4 --num-speakers 2 --debug
-./subtitle_diarizer.py movie.mp4 --json custom.json
+python subtitle_diarizer.py movie.mp4
+python subtitle_diarizer.py movie.mp4 --num-speakers 2 --debug
+python subtitle_diarizer.py movie.mp4 --json custom.json
 ```
 
 ---
 
-### Video encoder
+### Speaker identifier
 
-Encodes (and optionally slices) an input video into `work/video.mp4` for use by all other tools.
+Generates an agent instruction file (`subtitle_identify_speaker_agent.md`) that guides an LLM to identify human-readable speaker names from the diarization labels and write them as `speaker_name` in the JSON. Optionally scrapes title and character list from TMDB for context.
 
-**Script:** `video_in_encoder.py`
+**Script:** `subtitle_identify_speaker.py`
+
+**Agent tooling:** `subtitle_identify_speaker_get_chunk.py`, `subtitle_identify_speaker_submit_chunk.py`
 
 ```bash
-./video_in_encoder.py <video> [--start HH:MM:SS] [--end HH:MM:SS]
+python subtitle_identify_speaker.py [--tmdb URL]
 ```
 
 | Argument | Description |
 |---|---|
-| `video` | Input video file |
-| `--start HH:MM:SS` | Start time (default: beginning) |
-| `--end HH:MM:SS` | End time (default: end of file) |
+| `--tmdb URL` | TMDB movie URL to scrape title and character list (optional) |
 
-Uses CUDA hardware acceleration (`h264_nvenc`) if available, otherwise falls back to `libx264`. Output is always `work/video.mp4` relative to the script.
+Writes `subtitle_identify_speaker_agent.md` next to the script (gitignored). Paste the contents of that file into an LLM chat session — the agent will iteratively call the chunk tools to read the transcript and submit speaker name mappings until all chunks are processed.
+
+**Agent tools** (called by the LLM, not directly by the user):
+
+`subtitle_identify_speaker_get_chunk.py <chunk_idx>` — prints the Nth 5-minute window as `[SPEAKER_XX] text` lines.
+
+`subtitle_identify_speaker_submit_chunk.py <chunk_idx> <name1|name2|...>` — writes `speaker_name` for each subtitle in the chunk. The pipe-separated list must match the chunk length exactly.
 
 **Examples:**
 
 ```bash
-./video_in_encoder.py movie.mkv
-./video_in_encoder.py movie.mkv --start 00:05:00 --end 01:20:00
+python subtitle_identify_speaker.py
+python subtitle_identify_speaker.py --tmdb https://www.themoviedb.org/movie/12345
 ```
 
 ---
 
-*More tools coming.*
+### Subtitle translator
+
+Generates an agent instruction file (`subtitle_translate_agent.md`) that guides an LLM to translate the subtitle text chunk by chunk into a target language, writing results to a language-suffixed JSON file (e.g. `video.en.json`). Optionally scrapes title and character list from TMDB for context.
+
+**Script:** `subtitle_translate.py`
+
+**Agent tooling:** `subtitle_translate_get_chunk.py`, `subtitle_translate_submit_chunk.py`
+
+```bash
+python subtitle_translate.py --to LANG [--from LANG] [--tmdb URL]
+```
+
+| Argument | Description |
+|---|---|
+| `--to LANG` | Target language code, e.g. `en`, `hu`, `pt` (required) |
+| `--from LANG` | Source language code (optional — agent infers from dialogue if omitted) |
+| `--tmdb URL` | TMDB movie URL to scrape title and character list (optional) |
+
+Patches the `TO_LANG` constant in both chunk tools to the target language, then writes `subtitle_translate_agent.md` next to the script (gitignored). Paste the contents of that file into an LLM chat session — the agent will iteratively translate each chunk and submit the results until all chunks are processed. At the end the agent outputs a **Mistakes summary** of any speaker misattributions it noticed.
+
+The output JSON (`work/video.<lang>.json`) has the same structure as the source JSON but with `ocr_bboxes` and `crop_bbox` stripped and `text` replaced by the translation.
+
+**Agent tools** (called by the LLM, not directly by the user):
+
+`subtitle_translate_get_chunk.py <chunk_idx>` — prints the Nth 5-minute window as `[speaker_name] text` lines.
+
+`subtitle_translate_submit_chunk.py <chunk_idx> <line1|line2|...>` — writes translated text for each subtitle in the chunk. The pipe-separated list must match the chunk length exactly.
+
+**Examples:**
+
+```bash
+python subtitle_translate.py --to en --from pt
+python subtitle_translate.py --to hu --from pt --tmdb https://www.themoviedb.org/movie/12345
+python subtitle_translate.py --to en
+```
+
+---
+
+## Typical workflow
+
+1. **Encode** — `video_in_encoder.py` to produce `work/video.mp4`
+2. **Extract** — `subtitle_extractor.py` to produce `work/video.srt` + `work/video.json`
+3. **Refine** — `subtitle_refiner.py` to fix boundaries and text
+4. **Diarize** — `subtitle_diarizer.py` to add `speaker` labels to the JSON
+5. **Identify speakers** — `subtitle_identify_speaker.py` + LLM agent to add `speaker_name` labels
+6. **Translate** — `subtitle_translate.py` + LLM agent to produce a translated JSON
+7. **Remove** — `subtitle_remover.py` to inpaint the original subtitles out of the video
 
 ---
 
