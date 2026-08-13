@@ -5,10 +5,11 @@ A collection of Python scripts for video processing tasks.
 ## Requirements
 
 - Python 3.11
-- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`, `torch`, `torchvision`, `pyannote.audio`, `PyQt6`
+- `opencv-python`, `easyocr`, `Pillow`, `python-Levenshtein`, `tqdm`, `torch`, `torchvision`, `pyannote.audio`, `PyQt6`, `playwright`, `playwright-stealth`, `beautifulsoup4`
 
 ```bash
-pip install opencv-python easyocr Pillow python-Levenshtein tqdm torch torchvision pyannote.audio PyQt6
+pip install opencv-python easyocr Pillow python-Levenshtein tqdm torch torchvision pyannote.audio PyQt6 playwright playwright-stealth beautifulsoup4
+playwright install chromium
 ```
 
 Also requires `ffmpeg` / `ffprobe` on `PATH`.
@@ -33,7 +34,7 @@ python video_in_encoder.py <video> [--start HH:MM:SS] [--end HH:MM:SS]
 | `--start HH:MM:SS` | Start time (default: beginning) |
 | `--end HH:MM:SS` | End time (default: end of file) |
 
-Uses CUDA hardware acceleration (`h264_nvenc`) if available, otherwise falls back to `libx264`. Output is always `work/video.mp4` relative to the script.
+Uses CUDA hardware acceleration (`h264_nvenc`) if available, otherwise falls back to `libx264`. Audio is re-encoded to AAC 192k. Output is always `work/video.mp4` relative to the script.
 
 **Examples:**
 
@@ -290,6 +291,8 @@ python subtitle_identify_speaker.py --tmdb https://www.themoviedb.org/movie/1234
 
 Generates an agent instruction file (`subtitle_translate_agent.md`) that guides an LLM to translate the subtitle text chunk by chunk into a target language, writing results to a language-suffixed JSON file (e.g. `video.en.json`). Optionally scrapes title and character list from TMDB for context.
 
+If `--from` is provided, also writes a bbox-stripped copy of `work/video.json` as `work/video.<from>.json` (e.g. `work/video.pt.json`) for use by the output encoder.
+
 **Script:** `subtitle_translate.py`
 
 **Agent tooling:** `subtitle_translate_get_chunk.py`, `subtitle_translate_submit_chunk.py`
@@ -301,7 +304,7 @@ python subtitle_translate.py --to LANG [--from LANG] [--tmdb URL]
 | Argument | Description |
 |---|---|
 | `--to LANG` | Target language code, e.g. `en`, `hu`, `pt` (required) |
-| `--from LANG` | Source language code (optional — agent infers from dialogue if omitted) |
+| `--from LANG` | Source language code — also writes `work/video.<from>.json` stripped of OCR bbox data |
 | `--tmdb URL` | TMDB movie URL to scrape title and character list (optional) |
 
 Patches the `TO_LANG` constant in both chunk tools to the target language, then writes `subtitle_translate_agent.md` next to the script (gitignored). Paste the contents of that file into an LLM chat session — the agent will iteratively translate each chunk and submit the results until all chunks are processed. At the end the agent outputs a **Mistakes summary** of any speaker misattributions it noticed.
@@ -324,6 +327,47 @@ python subtitle_translate.py --to en
 
 ---
 
+### Output encoder
+
+Encodes the final output MKV(s) with muxed SRT subtitle tracks and full TMDB metadata embedded in the container. Produces 720p and 1080p outputs (720p only if the source is below 1080p).
+
+**Script:** `video_out_encoder.py`
+
+**Requires:** `playwright`, `playwright-stealth`, `beautifulsoup4` for TMDB scraping.
+
+```bash
+python video_out_encoder.py [out] [--tmdb URL] [--audio_primary_lang LANG] [--sub_primary_lang LANG]
+```
+
+| Argument | Description |
+|---|---|
+| `out` | Output base name without resolution/extension (optional) |
+| `--tmdb URL` | TMDB movie URL — scrapes title, year, tagline, overview, genres, rating, director, writers, cast, status, original language, budget, revenue |
+| `--audio_primary_lang LANG` | 2-char language code of the audio stream to mark as default |
+| `--sub_primary_lang LANG` | 2-char language code of the subtitle track to mark as default |
+
+If `out` is omitted, the output base name is inferred from the TMDB title and year (e.g. `Down.Quixote.2022`). Either `out` or `--tmdb` must be provided.
+
+**Source video:** uses `work/video_no_subs.mp4` if present, otherwise `work/video.mp4`.
+
+**Subtitle tracks:** all `work/video.??.json` files are converted to SRT and muxed in. English is the default track if present, otherwise the first alphabetically, overridable with `--sub_primary_lang`.
+
+**Output filenames:** `work/<base>.720p.x265.mkv` and `work/<base>.1080p.x265.mkv`.
+
+**Codec:** `hevc_nvenc` with CUDA if available, otherwise `libx265`. Audio is copied from the source.
+
+**TMDB metadata embedded as MKV tags:** `TITLE`, `DATE_RELEASED`, `COMMENT` (tagline), `DESCRIPTION` (overview), `GENRE`, `RATING`, `DIRECTOR`, `WRITTEN_BY`, `ACTOR` (full cast list), `ORIGINAL_MEDIA_TYPE`.
+
+**Examples:**
+
+```bash
+python video_out_encoder.py --tmdb https://www.themoviedb.org/movie/12345
+python video_out_encoder.py "My.Movie" --tmdb https://www.themoviedb.org/movie/12345
+python video_out_encoder.py --tmdb https://www.themoviedb.org/movie/12345 --sub_primary_lang en --audio_primary_lang pt
+```
+
+---
+
 ## Typical workflow
 
 1. **Encode** — `video_in_encoder.py` to produce `work/video.mp4`
@@ -331,8 +375,9 @@ python subtitle_translate.py --to en
 3. **Refine** — `subtitle_refiner.py` to fix boundaries and text
 4. **Diarize** — `subtitle_diarizer.py` to add `speaker` labels to the JSON
 5. **Identify speakers** — `subtitle_identify_speaker.py` + LLM agent to add `speaker_name` labels
-6. **Translate** — `subtitle_translate.py` + LLM agent to produce a translated JSON
-7. **Remove** — `subtitle_remover.py` to inpaint the original subtitles out of the video
+6. **Translate** — `subtitle_translate.py --from <src> --to <tgt>` + LLM agent to produce `work/video.<tgt>.json`; the `--from` flag also writes `work/video.<src>.json` for the output encoder
+7. **Remove** — `subtitle_remover.py` to inpaint the original subtitles out of the video, producing `work/video_no_subs.mp4`
+8. **Output** — `video_out_encoder.py --tmdb <url>` to produce the final MKV(s) with subtitles and metadata
 
 ---
 

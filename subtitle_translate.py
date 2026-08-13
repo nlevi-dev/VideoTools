@@ -1,5 +1,6 @@
 """Generate a translation agent instruction file and configure the chunk tools."""
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -68,6 +69,20 @@ def patch_tool(path: str, to_lang: str):
     src = re.sub(r'^TO_LANG\s*=\s*"[^"]*"', f'TO_LANG = "{to_lang}"', src, flags=re.MULTILINE)
     with open(path, "w", encoding="utf-8") as f:
         f.write(src)
+
+
+def write_stripped_json(from_lang: str, json_path: str):
+    """Write a bbox-stripped copy of json_path as video.<from_lang>.json."""
+    with open(json_path, encoding="utf-8") as f:
+        src = json.load(f)
+    subs = [
+        {k: v for k, v in s.items() if k not in ("ocr_bboxes", "crop_bbox")}
+        for s in src["subtitles"]
+    ]
+    out_path = json_path.rsplit(".", 1)[0] + f".{from_lang}.json"
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump({"subtitles": subs}, f, ensure_ascii=False, indent=2)
+    print(f"Written: {out_path}")
 
 
 def write_md(from_lang: str | None, to_lang: str, title: str | None = None, characters: list[str] | None = None):
@@ -161,6 +176,10 @@ def main():
         title, characters = fetch_tmdb(args.tmdb)
         print(f"  Title: {title}")
         print(f"  Characters ({len(characters)}): {', '.join(characters[:10])}{'…' if len(characters) > 10 else ''}")
+
+    if from_lang:
+        json_path = os.path.join(SCRIPT_DIR, "work", "video.json")
+        write_stripped_json(from_lang, json_path)
 
     patch_tool(GET_CHUNK_PATH, to_lang)
     patch_tool(SUBMIT_CHUNK_PATH, to_lang)
