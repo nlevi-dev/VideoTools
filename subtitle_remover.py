@@ -36,43 +36,43 @@ def load_model(device):
 
 # ── mask building ──────────────────────────────────────────────────────────────
 
-def build_frame_masks(subtitles, frame_count, fps,
-                      dil_x=20, dil_y=10, dil_t=5, frame_h=None, frame_w=None):
-    """Return a dict {frame_idx: mask_uint8} for frames that need inpainting."""
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_RECT, (2 * dil_x + 1, 2 * dil_y + 1))
-
-    raw: dict[int, np.ndarray] = {}
+def build_inpaint_set(subtitles, frame_count, fps, dil_t=5) -> set[int]:
+    """Return the set of frame indices that need inpainting (includes temporal dilation)."""
+    raw: set[int] = set()
     for sub in subtitles:
-        crop = sub["crop_bbox"]  # [x, y, w, h]
-        ox, oy = crop[0], crop[1]
         start_f = int(sub["start_ms"] / 1000 * fps)
         end_f   = int(sub["end_ms"]   / 1000 * fps)
-        mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
-        for box in sub["ocr_bboxes"]:
-            pts = np.array([[int(p[0]) + ox, int(p[1]) + oy] for p in box], dtype=np.int32)
-            cv2.fillPoly(mask, [pts], 255)
-        mask = cv2.dilate(mask, kernel)
         for fi in range(start_f, end_f + 1):
             if fi < frame_count:
-                if fi in raw:
-                    raw[fi] = cv2.bitwise_or(raw[fi], mask)
-                else:
-                    raw[fi] = mask.copy()
-
-    # temporal dilation
-    active = sorted(raw.keys())
-    expanded: dict[int, np.ndarray] = {}
-    for fi in active:
+                raw.add(fi)
+    expanded: set[int] = set()
+    for fi in raw:
         for delta in range(-dil_t, dil_t + 1):
             ni = fi + delta
             if 0 <= ni < frame_count:
-                if ni in expanded:
-                    expanded[ni] = cv2.bitwise_or(expanded[ni], raw[fi])
-                else:
-                    expanded[ni] = raw[fi].copy()
-
+                expanded.add(ni)
     return expanded
+
+
+def get_frame_mask(frame_idx, subtitles, fps, frame_h, frame_w,
+                   dil_x=40, dil_y=10, dil_t=5) -> np.ndarray:
+    """Build the inpainting mask for a single frame on demand."""
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * dil_x + 1, 2 * dil_y + 1))
+    mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
+    for sub in subtitles:
+        start_f = int(sub["start_ms"] / 1000 * fps)
+        end_f   = int(sub["end_ms"]   / 1000 * fps)
+        if not (start_f - dil_t <= frame_idx <= end_f + dil_t):
+            continue
+        crop = sub["crop_bbox"]
+        ox, oy = crop[0], crop[1]
+        sub_mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
+        for box in sub["ocr_bboxes"]:
+            pts = np.array([[int(p[0]) + ox, int(p[1]) + oy] for p in box], dtype=np.int32)
+            cv2.fillPoly(sub_mask, [pts], 255)
+        sub_mask = cv2.dilate(sub_mask, kernel)
+        mask = cv2.bitwise_or(mask, sub_mask)
+    return mask
 
 
 # ── inpainting ─────────────────────────────────────────────────────────────────
@@ -178,10 +178,8 @@ def main():
     frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
 
-    print("Building masks…")
-    masks = build_frame_masks(subtitles, total, fps,
-                              args.dil_x, args.dil_y, args.dil_t, frame_h, frame_w)
-    inpaint_set = set(masks.keys())
+    print("Building inpaint frame set…")
+    inpaint_set = build_inpaint_set(subtitles, total, fps, args.dil_t)
     print(f"Frames to inpaint: {len(inpaint_set)} / {total}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -195,7 +193,8 @@ def main():
     def flush_batch(batch_fis, batch_frames):
         union_mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
         for fi in batch_fis:
-            union_mask = cv2.bitwise_or(union_mask, masks[fi])
+            union_mask = cv2.bitwise_or(union_mask, get_frame_mask(
+                fi, subtitles, fps, frame_h, frame_w, args.dil_x, args.dil_y, args.dil_t))
         bounds = mask_strip_bounds(union_mask, frame_h, frame_w)
 
         if bounds is not None:
@@ -210,7 +209,8 @@ def main():
                 if comp_frames[i] is not None:
                     comp = cv2.resize(comp_frames[i], (frame_w, y1 - y0))
                     comp = cv2.cvtColor(comp.astype(np.uint8), cv2.COLOR_RGB2BGR)
-                    m = masks[fi][y0:y1, :, np.newaxis].astype(np.float32) / 255.0
+                    m = get_frame_mask(fi, subtitles, fps, frame_h, frame_w,
+                                       args.dil_x, args.dil_y, args.dil_t)[y0:y1, :, np.newaxis].astype(np.float32) / 255.0
                     frame = frame.copy()
                     frame[y0:y1] = (m * comp + (1 - m) * frame[y0:y1]).astype(np.uint8)
                 ffmpeg_proc.stdin.write(frame.tobytes())
