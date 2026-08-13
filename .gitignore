@@ -7,3 +7,4 @@ __pycache__
 *.json
 *.pth
 tmp_frames
+subtitle_identify_speaker_agent.md

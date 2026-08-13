@@ -12,6 +12,7 @@ from PyQt6.QtGui import QImage, QPixmap, QKeySequence, QShortcut, QColor, QPaint
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout,
     QLabel, QSlider, QTextEdit, QLineEdit, QSizePolicy, QScrollArea,
+    QCheckBox, QPushButton,
 )
 
 from subtitle_extractor import write_srt
@@ -35,7 +36,7 @@ CHUNK_HEIGHT     = 24
 TIMELINE_MARGIN  = 4
 
 
-def speaker_color(speaker: str | None, speaker_index: dict) -> QColor:
+def speaker_color(speaker: str | None, speaker_index: dict, *, _cache: dict = {}) -> QColor:
     if not speaker:
         return NO_SPEAKER_COLOR
     idx = speaker_index.setdefault(speaker, len(speaker_index))
@@ -53,6 +54,7 @@ class TimelineWidget(QWidget):
         self.zoom: float = 1.0          # 1.0 = full duration fits width
         self.pan_ms: float = 0.0        # left edge in ms
         self.speaker_index: dict = {}
+        self.speaker_field: str = "speaker"
         self.setMinimumHeight(CHUNK_HEIGHT + TIMELINE_MARGIN * 2)
         self.setMaximumHeight(CHUNK_HEIGHT + TIMELINE_MARGIN * 2)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -75,10 +77,11 @@ class TimelineWidget(QWidget):
 
     # ── public API ─────────────────────────────────────────────────────────────
 
-    def set_data(self, subtitles, duration_ms, speaker_index):
+    def set_data(self, subtitles, duration_ms, speaker_index, speaker_field="speaker"):
         self.subtitles = subtitles
         self.duration_ms = max(duration_ms, 1)
         self.speaker_index = speaker_index
+        self.speaker_field = speaker_field
         self.update()
 
     def set_pos(self, ms: int):
@@ -130,7 +133,7 @@ class TimelineWidget(QWidget):
             x1 = self._ms_to_x(sub["end_ms"])
             if x1 < 0 or x0 > self.width():
                 continue
-            color = speaker_color(sub.get("speaker"), self.speaker_index)
+            color = speaker_color(sub.get(self.speaker_field), self.speaker_index)
             p.fillRect(int(x0), y, max(1, int(x1 - x0)), h, color)
         # seeker
         sx = int(self._ms_to_x(self.pos_ms))
@@ -227,12 +230,32 @@ class RefinerWindow(QMainWindow):
         self._snap_undo: list[tuple] = []  # (sub_idx, 'start_ms'|'end_ms', old_val) or ('delete', sub_idx, sub_dict)
 
         self._cursor_pos: tuple[int, int] | None = None
+        self._use_speaker_name: bool = False
 
         self._build_ui()
         self._build_shortcuts()
         self._update_speaker_summary()
         self.seek_to(self._data.get("last_pos_ms", 0))
         self.setWindowTitle(f"Subtitle Refiner — {os.path.basename(json_path)}")
+
+    # ── speaker field helper ───────────────────────────────────────────────────
+
+    def _speaker_field(self) -> str:
+        return "speaker_name" if self._use_speaker_name else "speaker"
+
+    def _get_speaker(self, sub: dict) -> str | None:
+        return sub.get(self._speaker_field())
+
+    def _on_speaker_field_toggled(self, checked: bool):
+        self._use_speaker_name = checked
+        self._rebuild_speaker_index()
+        self._update_speaker_summary()
+        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index, self._speaker_field())
+        self._ignore_edit = True
+        if self._current_idx is not None:
+            self.speaker_edit.setText(self._get_speaker(self.subtitles[self._current_idx]) or "")
+        self._ignore_edit = False
+        self.seek_to(self.pos_ms)
 
     # ── data ───────────────────────────────────────────────────────────────────
 
@@ -245,6 +268,7 @@ class RefinerWindow(QMainWindow):
             sp = sub.get("speaker")
             if sp and sp not in self.speaker_index:
                 self.speaker_index[sp] = len(self.speaker_index)
+        self._use_speaker_name = False
 
     def _save(self):
         self._data["last_pos_ms"] = self.pos_ms
@@ -279,7 +303,7 @@ class RefinerWindow(QMainWindow):
         # seekbar tracks the visible window of the timeline
 
         self.timeline = TimelineWidget()
-        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
+        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index, self._speaker_field())
         lv.addWidget(self.timeline)
 
         self.time_label = QLabel("00:00:00.000  (0.0%)  [-, -]")
@@ -317,7 +341,11 @@ class RefinerWindow(QMainWindow):
         self.speaker_edit.returnPressed.connect(self.video_label.setFocus)
         rv.addWidget(self.speaker_edit)
 
-        from PyQt6.QtWidgets import QPushButton
+        self.speaker_name_toggle = QCheckBox("Use speaker_name field")
+        self.speaker_name_toggle.setChecked(False)
+        self.speaker_name_toggle.toggled.connect(self._on_speaker_field_toggled)
+        rv.addWidget(self.speaker_name_toggle)
+
         self.delete_btn = QPushButton("Delete subtitle")
         self.delete_btn.setEnabled(False)
         self.delete_btn.clicked.connect(self._delete_current)
@@ -541,7 +569,7 @@ class RefinerWindow(QMainWindow):
         if idx is not None:
             sub = self.subtitles[idx]
             self.text_edit.setPlainText(sub["text"])
-            self.speaker_edit.setText(sub.get("speaker") or "")
+            self.speaker_edit.setText(self._get_speaker(sub) or "")
         else:
             self.text_edit.setPlainText("")
             self.speaker_edit.setText("")
@@ -555,7 +583,7 @@ class RefinerWindow(QMainWindow):
         self._snap_undo.append(("delete", idx, sub))
         self.subtitles.pop(idx)
         self._current_idx = None
-        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
+        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index, self._speaker_field())
         self._update_speaker_summary()
         self.seek_to(self.pos_ms)
         print(f"Deleted [{idx}] '{sub['text']}'")
@@ -570,21 +598,21 @@ class RefinerWindow(QMainWindow):
     def _on_speaker_changed(self, val: str):
         if self._ignore_edit or self._current_idx is None:
             return
-        self.subtitles[self._current_idx]["speaker"] = val or None
+        self.subtitles[self._current_idx][self._speaker_field()] = val or None
         self._rebuild_speaker_index()
         self._update_speaker_summary()
-        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
+        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index, self._speaker_field())
         self.setWindowTitle(f"Subtitle Refiner — {os.path.basename(self.json_path)} *")
 
     def _rebuild_speaker_index(self):
         self.speaker_index = {}
         for sub in self.subtitles:
-            sp = sub.get("speaker")
+            sp = self._get_speaker(sub)
             if sp and sp not in self.speaker_index:
                 self.speaker_index[sp] = len(self.speaker_index)
 
     def _update_speaker_summary(self):
-        counts = Counter(sub.get("speaker") for sub in self.subtitles if sub.get("speaker"))
+        counts = Counter(self._get_speaker(sub) for sub in self.subtitles if self._get_speaker(sub))
         self.speaker_summary.setPlainText(
             "\n".join(f"{sp}: {n}" for sp, n in sorted(counts.items())) or "(none)"
         )
@@ -633,7 +661,7 @@ class RefinerWindow(QMainWindow):
         if field == "start_ms":
             ms -= self._one_frame_ms()
         self.subtitles[idx][field] = ms
-        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
+        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index, self._speaker_field())
         self.seek_to(self.pos_ms)
         print(f"Snap [{idx}] {field} = {ms} ms")
         self.setWindowTitle(f"Subtitle Refiner — {os.path.basename(self.json_path)} *")
@@ -694,7 +722,7 @@ class RefinerWindow(QMainWindow):
             idx, field, old_val = entry
             self.subtitles[idx][field] = old_val
             print(f"Undo [{idx}] {field} → {old_val} ms")
-        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index)
+        self.timeline.set_data(self.subtitles, self.duration_ms, self.speaker_index, self._speaker_field())
         self.seek_to(self.pos_ms)
         self.setWindowTitle(f"Subtitle Refiner — {os.path.basename(self.json_path)} *")
 
